@@ -63,6 +63,12 @@ const DISABLE_MOUSE = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
  */
 const DISABLE_ALTERNATE_SCROLL = "\x1b[?1007l";
 const ENABLE_ALTERNATE_SCROLL = "\x1b[?1007h";
+/**
+ * How long a press waits for the release that decides whether it was a wheel notch. A terminal that turns
+ * the wheel into arrow keys writes press and release together, so the release arrives within a frame or
+ * two, while a tapped arrow key is held for at least a display frame. See handleAlternateScrollKey().
+ */
+const ALTERNATE_SCROLL_HOLD_MS = 50;
 const FOCUS_IN = "\x1b[I";
 const FOCUS_OUT = "\x1b[O";
 const BEGIN_SYNCHRONIZED_OUTPUT = "\x1b[?2026h";
@@ -189,8 +195,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	};
 	private readonly wheelScroll: WheelScrollAccelerator;
 	private mouseEnabled: boolean;
-	/** Arrow press held for the current input batch; see handleAlternateScrollKey(). */
-	private pendingAlternateScrollPress?: { data: string; direction: -1 | 1 };
+	/** Arrow press waiting for the release that tells a wheel notch from a typed key. */
+	private heldAlternateScrollPress?: { data: string; direction: -1 | 1 };
+	private alternateScrollHoldTimer?: NodeJS.Timeout;
 	private replayingAlternateScrollPress = false;
 	private readonly scrollToEndIndicator?: () => string;
 	private readonly onRightClickPaste?: () => void;
@@ -346,7 +353,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	setMouseEnabled(enabled: boolean): void {
 		if (this.mouseEnabled === enabled) return;
 		this.mouseEnabled = enabled;
-		this.pendingAlternateScrollPress = undefined;
+		this.releaseAlternateScrollPress();
 		this.selection.reset();
 		this.scrollbar.reset();
 		this.clearComponentMouseGesture();
@@ -374,7 +381,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	protected override beforeTerminalStop(_options: TuiStopOptions): void {
-		this.pendingAlternateScrollPress = undefined;
+		this.releaseAlternateScrollPress();
 		this.search.close();
 		this.selection.cancelPress();
 		this.scrollbar.reset();
@@ -536,34 +543,54 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	/**
-	 * Terminals that ignore DECSET 1007 (kitty) turn the wheel into an Up/Down press and release in the
-	 * alternate screen while the mouse is not captured. Hold an unmodified arrow press for the current
-	 * input batch: its release turns it into a transcript scroll, anything else replays it as a key.
+	 * Terminals that do not honour DECSET 1007 (kitty) turn the wheel in the alternate screen into an
+	 * ArrowUp/ArrowDown press followed by its release while the mouse is not captured, which moves the
+	 * prompt cursor instead of scrolling the transcript. A wheel's release always comes, so hold the press
+	 * and let what arrives first decide: the release means a wheel notch, anything else means a key.
 	 */
 	private handleAlternateScrollKey(data: string): { consume?: boolean } | undefined {
 		if (this.replayingAlternateScrollPress) return undefined;
-		const pending = this.pendingAlternateScrollPress;
-		if (pending) {
-			this.pendingAlternateScrollPress = undefined;
-			if (isKeyRelease(data) && this.alternateScrollDirection(data) === pending.direction) {
-				this.scrollBy(pending.direction);
+		const held = this.heldAlternateScrollPress;
+		if (held) {
+			this.heldAlternateScrollPress = undefined;
+			this.clearAlternateScrollHold();
+			if (isKeyRelease(data) && this.alternateScrollDirection(data) === held.direction) {
+				this.scrollBy(held.direction);
 				return { consume: true };
 			}
-			this.replayAlternateScrollPress(pending.data);
-		}
-		if (this.mouseEnabled || isKeyRelease(data) || isKeyRepeat(data)) return undefined;
-		const direction = this.alternateScrollDirection(data);
-		if (direction === undefined || this.shouldDeferViewportInputToOverlay() || this.search.isFocused()) {
-			return undefined;
-		}
-		this.pendingAlternateScrollPress = { data, direction };
-		queueMicrotask(() => {
-			const held = this.pendingAlternateScrollPress;
-			if (held?.data !== data) return;
-			this.pendingAlternateScrollPress = undefined;
 			this.replayAlternateScrollPress(held.data);
-		});
+		}
+		if (!this.holdsAlternateScrollPress() || isKeyRelease(data) || isKeyRepeat(data)) return undefined;
+		const direction = this.alternateScrollDirection(data);
+		if (direction === undefined) return undefined;
+		this.heldAlternateScrollPress = { data, direction };
+		this.alternateScrollHoldTimer = setTimeout(() => this.releaseAlternateScrollPress(), ALTERNATE_SCROLL_HOLD_MS);
+		this.alternateScrollHoldTimer.unref();
 		return { consume: true };
+	}
+
+	/** Only a terminal that reports key releases, ignores alternate-scroll control, and has no overlay holds. */
+	private holdsAlternateScrollPress(): boolean {
+		return (
+			!this.mouseEnabled &&
+			this.terminal.kittyProtocolActive &&
+			!this.shouldDeferViewportInputToOverlay() &&
+			!this.search.isFocused()
+		);
+	}
+
+	/** Give the held press back as the key it was, because nothing said it came from the wheel. */
+	private releaseAlternateScrollPress(): void {
+		this.clearAlternateScrollHold();
+		const held = this.heldAlternateScrollPress;
+		this.heldAlternateScrollPress = undefined;
+		if (held) this.replayAlternateScrollPress(held.data);
+	}
+
+	private clearAlternateScrollHold(): void {
+		if (!this.alternateScrollHoldTimer) return;
+		clearTimeout(this.alternateScrollHoldTimer);
+		this.alternateScrollHoldTimer = undefined;
 	}
 
 	private alternateScrollDirection(data: string): -1 | 1 | undefined {

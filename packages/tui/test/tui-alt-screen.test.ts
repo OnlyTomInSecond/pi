@@ -166,6 +166,14 @@ describe("TuiAltScreen", () => {
 		await terminal.waitForRender();
 		assert.strictEqual(transcript.scrollTop, bottom - 1);
 		assert.deepStrictEqual(editorInputs, []);
+
+		// A fast wheel spin delivers the press and the release in separate stdin reads.
+		terminal.sendInput("\x1b[A");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		terminal.sendInput("\x1b[1;1:3A");
+		await terminal.waitForRender();
+		assert.strictEqual(transcript.scrollTop, bottom - 2);
+		assert.deepStrictEqual(editorInputs, []);
 		tui.stop();
 	});
 
@@ -195,7 +203,7 @@ describe("TuiAltScreen", () => {
 		const bottom = transcript.scrollTop;
 
 		terminal.sendInput("\x1b[A");
-		await Promise.resolve();
+		await new Promise((resolve) => setTimeout(resolve, 80));
 		assert.deepStrictEqual(editorInputs, ["\x1b[A"]);
 		assert.strictEqual(transcript.scrollTop, bottom);
 		tui.stop();
