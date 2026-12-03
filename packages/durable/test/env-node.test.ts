@@ -144,7 +144,7 @@ afterEach(async () => {
 		} catch {}
 	}
 	for (const dir of tempDirs.splice(0)) await removeTempDir(dir);
-}, 15_000);
+});
 
 describe("NodeExecutionEnv filesystem", () => {
 	it("reads, writes, lists, and removes files and directories", async () => {
@@ -752,6 +752,38 @@ describe("NodeExecutionEnv shell", () => {
 		}
 	});
 
+	// #12340: Git Bash cuts quoted arguments after about 8 KB and splits unquoted ones at newlines.
+	it.skipIf(process.platform === "win32" && !existsSync(`${process.env.ProgramFiles}\\Git\\bin\\bash.exe`))(
+		"passes Windows bash commands in an environment variable",
+		async () => {
+			const root = createTempDir();
+			let shellPath = `${process.env.ProgramFiles}\\Git\\bin\\bash.exe`;
+			const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+			if (process.platform !== "win32") {
+				shellPath = join(root, "bash.exe");
+				getOrThrow(
+					await new NodeExecutionEnv({ cwd: root }).writeFile(
+						shellPath,
+						'#!/bin/sh\nprintf \'args:%s\\n\' "$1" >&2\nexec /bin/bash "$@"\n',
+						BACKGROUND_CONTEXT,
+					),
+				);
+				await chmod(shellPath, 0o755);
+				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			}
+			try {
+				const bashEnv = new NodeExecutionEnv({ cwd: root, shellPath });
+				const command = `printf 'START\\n'; # ${"a ".repeat(10_000)}\ntrue\nprintf '%s\\n' "\${PI_BASH_COMMAND-unset}" DONE`;
+				const collected = await collectShellOutput(bashEnv, command, { inheritEnv: false }, BACKGROUND_CONTEXT);
+				const result = getOrThrow(collected.result);
+				expect(collected.output.replace(/^args:.*\n/m, "")).toBe("START\nunset\nDONE\n");
+				expect(result.exitCode).toBe(0);
+			} finally {
+				if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+			}
+		},
+	);
+
 	it.skipIf(process.platform !== "win32")(
 		"settles after the shell exits when a detached descendant retains inherited stdio",
 		async () => {
@@ -789,7 +821,7 @@ describe("NodeExecutionEnv shell", () => {
 			await env.cleanup(BACKGROUND_CONTEXT);
 		}
 		await expect(withTimeout(execution, 3000)).resolves.toMatchObject({ ok: true });
-	}, 20_000);
+	});
 
 	it("streams combined stdout and stderr", async () => {
 		const root = createTempDir();

@@ -1,14 +1,20 @@
 // The app under test, driven as a person would: launched from `PI_APP`, read through UI Automation (FlaUI: the cover's
-// `loading`, and the stand-in page's values by their element ids, which WebView2 gives UI Automation), and moved with
-// real input (SendInput through FlaUI) and Windows' own hit test (WM_NCHITTEST). Points are the client area's DIPs; the
-// test process is per-monitor DPI aware, so what it gets from Windows is physical pixels.
+// `loading`, and the stand-in page's control, which WebView2 gives UI Automation; what the page shows: StandIn.cs), and
+// moved with real input (SendInput through FlaUI) and Windows' own hit test (WM_NCHITTEST). Points are the client
+// area's DIPs; the test process is per-monitor DPI aware, so what it gets from Windows is physical pixels. Each launch
+// has a WebView2 user data folder of its own (WebView2's own variable, which overrides the app's folder), removed once
+// the app ended: no two launches share a browser, and the developer's own stays as it is (Astra, review round 1). A
+// launch owns its process from the start: one whose window never comes is ended all the same.
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.Management;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
+using FlaUI.Core.Definitions;
 using FlaUI.Core.Input;
 using FlaUI.Core.WindowsAPI;
 using FlaUI.UIA3;
@@ -23,7 +29,14 @@ sealed partial class PiApp : IDisposable
 	public static readonly TimeSpan Patience = TimeSpan.FromSeconds(60);
 
 	readonly Application app;
-	readonly UIA3Automation automation = new();
+	readonly UIA3Automation automation;
+	/// <summary>
+	/// The WebView2 user data folder of this launch's own, removed with it; none when the test owns it.
+	/// </summary>
+	readonly string? data;
+
+	/// <summary>The port WebView2's DevTools listen on, for a launch with them.</summary>
+	public int? DevToolsPort { get; }
 
 	/// <summary>The app's window.</summary>
 	public Window Window { get; }
@@ -31,44 +44,184 @@ sealed partial class PiApp : IDisposable
 	/// <summary>The window's handle.</summary>
 	public nint Handle { get; }
 
-	PiApp(Application app)
+	/// <summary>
+	/// The app <paramref name="launch"/> starts or attaches, owned from before it starts: whatever fails on the way to
+	/// its window, the app is ended and <paramref name="data"/> removed (Astra, review round 1 and the Polish review).
+	/// </summary>
+	PiApp(Func<Application> launch, string? data, int? devToolsPort)
 	{
-		this.app = app;
-		Window = app.GetMainWindow(automation, Patience) ?? throw new InvalidOperationException("the app showed no window");
-		Handle = Window.Properties.NativeWindowHandle.Value;
+		this.data = data;
+		DevToolsPort = devToolsPort;
+		Application? launched = null;
+		UIA3Automation? looking = null;
+		try
+		{
+			looking = new UIA3Automation();
+			launched = launch();
+			Window = launched.GetMainWindow(looking, Patience)
+				?? throw new InvalidOperationException("the app showed no window");
+			Handle = Window.Properties.NativeWindowHandle.Value;
+		}
+		catch
+		{
+			End(launched, looking, data);
+			throw;
+		}
+		app = launched;
+		automation = looking;
 	}
 
-	/// <summary>The app at <c>PI_APP</c>, launched; its window found.</summary>
-	public static PiApp Launch() => new(Application.Launch(Executable));
+	/// <summary>
+	/// The app at <c>PI_APP</c>, launched with a WebView2 user data folder of its own; its window found.
+	/// </summary>
+	public static PiApp Launch() => LaunchFresh(null);
 
-	/// <summary>The app at <c>PI_APP</c>, launched with WebView2's user data in <paramref name="folder"/> (WebView2's own
-	/// variable, which overrides the app's folder); its window found.</summary>
-	public static PiApp LaunchWithWebViewData(string folder)
+	/// <summary>
+	/// The app at <c>PI_APP</c>, launched as <see cref="Launch"/> with WebView2's DevTools on a free port
+	/// (<see cref="DevTools"/>).
+	/// </summary>
+	public static PiApp LaunchWithDevTools() => LaunchFresh(FreePort());
+
+	/// <summary>
+	/// The app at <c>PI_APP</c>, launched with a WebView2 user data folder of its own, owned from its creation (Astra,
+	/// the Polish re-review), and with DevTools on <paramref name="devToolsPort"/> if given.
+	/// </summary>
+	static PiApp LaunchFresh(int? devToolsPort)
+	{
+		var folder = NewDataFolder();
+		ProcessStartInfo start;
+		try
+		{
+			start = StartInfo(folder);
+			if (devToolsPort is { } port)
+				start.Environment["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = $"--remote-debugging-port={port}";
+		}
+		catch
+		{
+			RemoveFolder(folder);
+			throw;
+		}
+		return new(() => Application.Launch(start), folder, devToolsPort);
+	}
+
+	/// <summary>
+	/// The app at <c>PI_APP</c>, launched with WebView2's user data in <paramref name="folder"/>, which the test owns;
+	/// its window found.
+	/// </summary>
+	public static PiApp LaunchWithWebViewData(string folder) =>
+		new(() => Application.Launch(StartInfo(folder)), null, null);
+
+	/// <summary>
+	/// The app running as <paramref name="process"/>, once it has a window; <paramref name="folder"/>, its WebView2 user
+	/// data folder, removed with it.
+	/// </summary>
+	public static PiApp Attach(Process process, string folder) => new(() => Application.Attach(process), folder, null);
+
+	/// <summary>How the app at <c>PI_APP</c> starts with WebView2's user data in <paramref name="folder"/>.</summary>
+	public static ProcessStartInfo StartInfo(string folder)
 	{
 		var start = new ProcessStartInfo(Executable) { UseShellExecute = false };
 		start.Environment["WEBVIEW2_USER_DATA_FOLDER"] = folder;
-		return new(Application.Launch(start));
+		return start;
 	}
 
-	/// <summary>The app running as <paramref name="process"/>, once it has a window.</summary>
-	public static PiApp Attach(Process process) => new(Application.Attach(process));
+	/// <summary>A new WebView2 user data folder for one launch.</summary>
+	public static string NewDataFolder() => Directory.CreateTempSubdirectory("p3-windows-webview-").FullName;
 
-	/// <summary>The app's executable: <c>PI_APP</c> (a trust boundary: the environment `tools/vm ui-test` sets).</summary>
+	/// <summary>A TCP port free on the loopback now.</summary>
+	static int FreePort()
+	{
+		var listener = new TcpListener(IPAddress.Loopback, 0);
+		listener.Start();
+		int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+		listener.Stop();
+		return port;
+	}
+
+	/// <summary>A DevTools session with the page (a launch with DevTools only).</summary>
+	public DevTools DevTools() =>
+		UITests.DevTools.Connect(DevToolsPort ?? throw new InvalidOperationException("launched without DevTools"));
+
+	/// <summary>
+	/// The app's executable: <c>PI_APP</c> (a trust boundary: the environment `tools/vm ui-test` sets).
+	/// </summary>
 	public static string Executable =>
-		Environment.GetEnvironmentVariable("PI_APP") ?? throw new InvalidOperationException("PI_APP names no app: run tools/vm ui-test");
+		Environment.GetEnvironmentVariable("PI_APP")
+			?? throw new InvalidOperationException("PI_APP names no app: run tools/vm ui-test");
 
-	/// <summary>Waits until the cover went and the page shows its values, both in one look.</summary>
+	/// <summary>Waits until the cover went and the page's control is there, both in one look.</summary>
 	public void WaitForPage() => Until(() => "the page shown", () => Shown);
 
-	/// <summary>Whether the cover is down and the page shows its values (not yet, while UI Automation times out).</summary>
+	/// <summary>Waits until the cover is up.</summary>
+	public void WaitForCover() => Until(() => "the cover up", () => CoverUp == true);
+
+	/// <summary>
+	/// Asserts that the cover stays up for <paramref name="seconds"/>, looked at again and again: no moment shown, and
+	/// at least ten looks that UI Automation answered (a look it gave up on proves nothing; Astra, the Polish review).
+	/// </summary>
+	public void AssertCoveredFor(double seconds, string why) => AssertCoverStays(true, seconds, why);
+
+	/// <summary>
+	/// Asserts that the cover stays down for <paramref name="seconds"/>, as <see cref="AssertCoveredFor"/>.
+	/// </summary>
+	public void AssertUncoveredFor(double seconds, string why) => AssertCoverStays(false, seconds, why);
+
+	void AssertCoverStays(bool up, double seconds, string why)
+	{
+		var clock = Stopwatch.StartNew();
+		int seen = 0;
+		while (clock.Elapsed < TimeSpan.FromSeconds(seconds) || seen < 10)
+		{
+			if (clock.Elapsed > Patience) throw new AssertFailedException($"only {seen} looks answered: {why}");
+			var now = CoverUp;
+			Assert.AreNotEqual(!up, now, $"the cover {(up ? "went" : "came")}: {why}");
+			if (now == up) seen++;
+			Thread.Sleep(50);
+		}
+	}
+
+	/// <summary>The colour on the screen at the client point (<paramref name="x"/>, <paramref name="y"/>).</summary>
+	public Rgb ColorAt(double x, double y)
+	{
+		var point = ToScreen(x, y);
+		var screen = GetDC(0);
+		try
+		{
+			uint pixel = GetPixel(screen, point.X, point.Y);
+			return new Rgb((byte)(pixel & 0xFF), (byte)((pixel >> 8) & 0xFF), (byte)((pixel >> 16) & 0xFF));
+		}
+		finally
+		{
+			ReleaseDC(0, screen);
+		}
+	}
+
+	/// <summary>Whether the cover is up; none when UI Automation gave up on the look (a busy app).</summary>
+	public bool? CoverUp
+	{
+		get
+		{
+			try
+			{
+				return Window.FindFirstDescendant(cf => cf.ByAutomationId("loading")) is not null;
+			}
+			catch (COMException)
+			{
+				return null;
+			}
+		}
+	}
+
+	/// <summary>
+	/// Whether the cover is down and the page's control is there (not yet, while UI Automation times out).
+	/// </summary>
 	public bool Shown
 	{
 		get
 		{
 			try
 			{
-				return Window.FindFirstDescendant(cf => cf.ByAutomationId("loading")) is null &&
-					Window.FindFirstDescendant(cf => cf.ByAutomationId("titlebar-area")) is not null;
+				return Window.FindFirstDescendant(cf => cf.ByAutomationId("loading")) is null && FindControl() is not null;
 			}
 			catch (COMException)
 			{
@@ -78,39 +231,32 @@ sealed partial class PiApp : IDisposable
 		}
 	}
 
-	/// <summary>What the stand-in page shows in the element <paramref name="id"/>, once it is there.</summary>
-	public string Value(string id)
-	{
-		string? value = null;
-		Until(() => $"the page's {id}", () => (value = Window.FindFirstDescendant(cf => cf.ByAutomationId(id))?.Name) is { Length: > 0 });
-		return value!;
-	}
+	/// <summary>
+	/// The stand-in page's control (`[data-stand-in-control]`, a button named <c>Control</c>), if UI Automation finds
+	/// it.
+	/// </summary>
+	AutomationElement? FindControl() =>
+		Window.FindFirstDescendant(cf => cf.ByControlType(ControlType.Button).And(cf.ByName("Control")));
 
-	/// <summary>Waits until the page shows in <paramref name="id"/> what <paramref name="done"/> accepts; returns it.</summary>
-	public string ValueUntil(string id, Func<string, bool> done)
-	{
-		string value = "";
-		Until(() => $"the page's {id} as expected (last: {value})", () => done(value = Value(id)));
-		return value;
-	}
-
-	/// <summary>The page's element <paramref name="id"/>, in client DIPs.</summary>
-	public Rect Element(string id)
+	/// <summary>The stand-in page's control in its top bar, in client DIPs.</summary>
+	public CssRect Control()
 	{
 		AutomationElement? element = null;
-		Until(() => $"the page's element {id}", () => (element = Window.FindFirstDescendant(cf => cf.ByAutomationId(id))) is not null);
+		Until(() => "the page's control", () => (element = FindControl()) is not null);
 		var box = element!.BoundingRectangle;
 		var origin = ToScreen(0, 0);
-		return new Rect((box.X - origin.X) / Scale, (box.Y - origin.Y) / Scale, box.Width / Scale, box.Height / Scale);
+		return new CssRect((box.X - origin.X) / Scale, (box.Y - origin.Y) / Scale, box.Width / Scale, box.Height / Scale);
 	}
 
 	/// <summary>The middle of <paramref name="rect"/>.</summary>
-	public static (double X, double Y) Center(Rect rect) => (rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
+	public static (double X, double Y) Center(CssRect rect) => (rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
 
 	/// <summary>The window's scale: its monitor's DPI over 96.</summary>
 	public double Scale => GetDpiForWindow(Handle) / 96.0;
 
-	/// <summary>The client point (<paramref name="x"/>, <paramref name="y"/>) in DIPs, on the screen in physical pixels.</summary>
+	/// <summary>
+	/// The client point (<paramref name="x"/>, <paramref name="y"/>) in DIPs, on the screen in physical pixels.
+	/// </summary>
 	public Point ToScreen(double x, double y)
 	{
 		var point = new Win32Point { X = (int)Math.Round(x * Scale), Y = (int)Math.Round(y * Scale) };
@@ -138,7 +284,9 @@ sealed partial class PiApp : IDisposable
 		}
 	}
 
-	/// <summary>What Windows' hit test answers at the client point (the name of its HT code: caption, client, maximize...).</summary>
+	/// <summary>
+	/// What Windows' hit test answers at the client point (the name of its HT code: caption, client, maximize...).
+	/// </summary>
 	public string HitTest(double x, double y)
 	{
 		var point = ToScreen(x, y);
@@ -156,7 +304,7 @@ sealed partial class PiApp : IDisposable
 	}
 
 	/// <summary>What Windows' hit test answers at the middle of <paramref name="rect"/>.</summary>
-	public string HitTest(Rect rect)
+	public string HitTest(CssRect rect)
 	{
 		var (x, y) = Center(rect);
 		return HitTest(x, y);
@@ -179,19 +327,29 @@ sealed partial class PiApp : IDisposable
 	}
 
 	/// <summary>A left click in the middle of <paramref name="rect"/>, the window in front.</summary>
-	public void Click(Rect rect)
+	public void Click(CssRect rect)
 	{
 		var (x, y) = Center(rect);
 		Window.SetForeground();
 		Mouse.Click(ToScreen(x, y));
 	}
 
-	/// <summary>Presses at the client point, moves by (<paramref name="dx"/>, <paramref name="dy"/>) DIPs, releases.</summary>
-	public void Drag(double x, double y, double dx, double dy)
+	/// <summary>
+	/// Moves the pointer to the client point (<paramref name="x"/>, <paramref name="y"/>), the window in front.
+	/// </summary>
+	public void Hover(double x, double y)
 	{
 		Window.SetForeground();
+		Mouse.MoveTo(ToScreen(x, y));
+	}
+
+	/// <summary>
+	/// Presses at the client point, moves by (<paramref name="dx"/>, <paramref name="dy"/>) DIPs, releases.
+	/// </summary>
+	public void Drag(double x, double y, double dx, double dy)
+	{
+		Hover(x, y);
 		var from = ToScreen(x, y);
-		Mouse.MoveTo(from);
 		Mouse.Down(MouseButton.Left);
 		try
 		{
@@ -237,8 +395,10 @@ sealed partial class PiApp : IDisposable
 	/// <summary>Whether the window is minimized.</summary>
 	public bool Minimized => IsIconic(Handle);
 
-	/// <summary>The app's WebView2 processes: its browser (a child of the app) and the browser's children, each with its
-	/// kind (<c>browser</c>, or its <c>--type</c>: renderer, gpu-process, utility...).</summary>
+	/// <summary>
+	/// The app's WebView2 processes: its browser (a child of the app) and the browser's children, each with its kind
+	/// (<c>browser</c>, or its <c>--type</c>: renderer, gpu-process, utility...).
+	/// </summary>
 	public List<(int Id, string Kind)> WebViewProcesses()
 	{
 		using var query = new ManagementObjectSearcher(
@@ -250,29 +410,72 @@ sealed partial class PiApp : IDisposable
 				Line: process["CommandLine"] as string ?? ""))
 			.ToList();
 		var browsers = all.Where(process => process.Parent == app.ProcessId).Select(process => process.Id).ToHashSet();
-		return [.. all.Where(process => browsers.Contains(process.Id) || browsers.Contains(process.Parent)).Select(process =>
-		{
-			var type = process.Line.Split(' ').FirstOrDefault(part => part.StartsWith("--type=", StringComparison.Ordinal));
-			return (process.Id, type?["--type=".Length..] ?? "browser");
-		})];
+		return [.. all
+			.Where(process => browsers.Contains(process.Id) || browsers.Contains(process.Parent))
+			.Select(process =>
+			{
+				var type = process.Line.Split(' ')
+					.FirstOrDefault(part => part.StartsWith("--type=", StringComparison.Ordinal));
+				return (process.Id, type?["--type=".Length..] ?? "browser");
+			})];
 	}
 
-	/// <summary>Closes the app (killed if it does not close).</summary>
-	public void Dispose()
+	/// <summary>Closes the app (killed if it does not close) and removes its own WebView2 user data folder.</summary>
+	public void Dispose() => End(app, automation, data);
+
+	/// <summary>
+	/// Ends <paramref name="app"/> (closed, else killed), lets go of <paramref name="automation"/> and removes
+	/// <paramref name="data"/>, as far as each is there.
+	/// </summary>
+	static void End(Application? app, UIA3Automation? automation, string? data)
 	{
-		app.Close();
-		if (!app.HasExited) app.Kill();
-		app.Dispose();
-		automation.Dispose();
+		try
+		{
+			if (app is not null && !app.HasExited)
+			{
+				app.Close();
+				if (!app.HasExited) app.Kill();
+			}
+		}
+		finally
+		{
+			app?.Dispose();
+			automation?.Dispose();
+			if (data is not null) RemoveFolder(data);
+		}
 	}
 
-	/// <summary>Polls <paramref name="done"/> until it holds, failing after <see cref="Patience"/> with <paramref name="what"/>.</summary>
+	/// <summary>
+	/// Removes <paramref name="folder"/> once WebView2's processes let go of it (a moment after they ended); one still
+	/// held after <see cref="Patience"/> is left in the temporary folder rather than hiding the test's own result.
+	/// </summary>
+	public static void RemoveFolder(string folder)
+	{
+		var clock = Stopwatch.StartNew();
+		while (Directory.Exists(folder))
+		{
+			try
+			{
+				Directory.Delete(folder, true);
+			}
+			catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+			{
+				if (clock.Elapsed > Patience) return;
+				Thread.Sleep(200);
+			}
+		}
+	}
+
+	/// <summary>
+	/// Polls <paramref name="done"/> until it holds, failing after <see cref="Patience"/> with <paramref name="what"/>.
+	/// </summary>
 	public static void Until(Func<string> what, Func<bool> done)
 	{
 		var clock = Stopwatch.StartNew();
 		while (!done())
 		{
-			if (clock.Elapsed > Patience) throw new AssertFailedException($"not within {Patience.TotalSeconds} s: {what()}");
+			if (clock.Elapsed > Patience)
+				throw new AssertFailedException($"not within {Patience.TotalSeconds} s: {what()}");
 			Thread.Sleep(50);
 		}
 	}
@@ -296,6 +499,15 @@ sealed partial class PiApp : IDisposable
 
 	[LibraryImport("user32.dll")]
 	private static partial uint GetDpiForWindow(nint hwnd);
+
+	[LibraryImport("user32.dll")]
+	private static partial nint GetDC(nint hwnd);
+
+	[LibraryImport("user32.dll")]
+	private static partial int ReleaseDC(nint hwnd, nint dc);
+
+	[LibraryImport("gdi32.dll")]
+	private static partial uint GetPixel(nint dc, int x, int y);
 
 	[LibraryImport("user32.dll")]
 	[return: MarshalAs(UnmanagedType.Bool)]

@@ -19,12 +19,14 @@ import {
 	WarningIcon,
 } from "@earendil-works/p3/v1/web";
 import {
+	createContext,
 	memo,
 	type ReactElement,
 	type ReactNode,
 	type Ref,
 	type RefObject,
 	useCallback,
+	useContext,
 	useEffect,
 	useLayoutEffect,
 	useRef,
@@ -48,7 +50,6 @@ import {
 } from "../ui/index.ts";
 import { ActivityRow, CaughtUpAt } from "./activity.tsx";
 import styles from "./chat.module.css";
-import type { QuotedAnswer } from "./chips.ts";
 import { ErrorNotice } from "./error-detail.tsx";
 import { useTouchOnly } from "./media.ts";
 import { messageParts } from "./quote-text.ts";
@@ -56,12 +57,16 @@ import { QuoteReference } from "./quotes.tsx";
 import { MessageImages, ResultsView } from "./results.tsx";
 import { useReveal, useRevealing } from "./reveal.ts";
 
-// PORT: `Quoting` lived in prompt.tsx (the composer's quoting actions), which is data wiring and not ported. The
-// shape is kept so the pane's quoting props read as they did; the wiring layer provides the actions.
+/** An answer to quote: its row's key (which names it) and its text. */
+type QuotedAnswer = { readonly key: string; readonly text: string };
+
+/** The composer's quoting actions, provided by the wiring layer (session-view.tsx). */
 export type Quoting = {
+	/** A finished answer, quoted whole. */
 	readonly answer: (answer: QuotedAnswer) => void;
 	/** Markdown, quoted in the text. */
 	readonly text: (markdown: string) => void;
+	/** Text selected in the agent's prose, quoted in the text as Markdown, its code fenced. */
 	readonly selection: (selection: SelectionMenu.SelectionMenuSelection) => void;
 };
 
@@ -128,27 +133,36 @@ export type Sender = {
 /**
  * Whose a message is, as its reader sees it: the reader's own (`user`, at the end side, alone there), another
  * person's (`other`) or another agent's (`agent`, also a tool's input that names no one), both at the start side.
- * `reader`: "owner", or the guest's ID; while not known, the owner's messages are the reader's. A message sent from
+ * `reader`: the reader's person id; while not known, every person's message is the reader's. A message sent from
  * this page (`outgoing-…`) is always the reader's.
  */
 export function sideOf(sender: Sender, reader: string | undefined): "user" | "other" | "agent" {
 	if (sender.key.startsWith("outgoing-")) return "user";
 	if (sender.agent || sender.peer || !sender.author) return "agent";
-	const own =
-		reader === undefined || reader === "owner"
-			? sender.author.kind === "owner"
-			: sender.author.kind === "guest" && sender.author.id === reader;
-	return own ? "user" : "other";
+	// p2's `owner` and `guest` authors reach p3 only as `EARLIER_INPUT`, an input placed before authors were recorded:
+	// the reader's own.
+	if (sender.author.kind !== "person") return "user";
+	return reader === undefined || sender.author.id === reader ? "user" : "other";
 }
+
+/** A person's name by their id, as the page knows it now; `undefined` while it is not known. */
+export type PersonNameOf = (person: string) => string | undefined;
+
+const NO_NAMES: PersonNameOf = () => undefined;
+
+/** The names of the people writing in the conversation, for its sender lines (`ConversationPane` provides them). */
+const PersonNames = createContext<PersonNameOf>(NO_NAMES);
 
 /** Whose a message that is not the reader's is, above it: an agent after a robot as small as the letters. */
 export function SenderLine({ sender, side, after }: { sender: Sender; side: "other" | "agent"; after?: string }) {
+	const names = useContext(PersonNames);
+	const author = sender.author;
 	const name =
 		side === "other"
-			? (sender.author?.name ?? "Someone")
+			? ((author?.kind === "person" ? names(author.id) : author?.name) ?? "Someone")
 			: sender.agent
 				? [sender.agent.from.name, AGENT_INTENTS[sender.agent.intent]].filter(Boolean).join(" · ")
-				: (sender.peer?.title ?? "Agent");
+				: sender.peer?.title || "Agent";
 	return (
 		// One line: another session's title may be long.
 		<Message.Meta className={styles.sender}>
@@ -484,7 +498,7 @@ export const ItemView = memo(function ItemView({
 	onDetail?: ((key: string, step: string | undefined) => void) | undefined;
 	/** Quotes the agent's prose, or text in it, in the composer; absent where the reader may not write. */
 	quoting?: Quoting | undefined;
-	/** Who is reading: "owner", or the guest's ID (`sideOf`): their own messages are at the end side, unnamed. */
+	/** Who is reading, their person id (`sideOf`): their own messages are at the end side, unnamed. */
 	reader: string | undefined;
 	onFillGap: (item: GapItem) => void;
 }) {
@@ -699,8 +713,8 @@ export const ConversationPane = memo(function ConversationPane({
 	resyncedAt,
 	retrying,
 	tools,
-	owner,
-	reader = owner ? "owner" : undefined,
+	reader,
+	names,
 	list,
 	heights,
 	detail,
@@ -729,10 +743,10 @@ export const ConversationPane = memo(function ConversationPane({
 	/** The model's request failed and is tried again: when (ms), and why. */
 	retrying: { readonly at: number; readonly error: string } | undefined;
 	tools: ToolActivityTable;
-	/** Whether the owner is reading. */
-	owner: boolean;
-	/** Who is reading: "owner", or the guest's ID (`sideOf`); by default the owner, if `owner`. */
-	reader?: string | undefined;
+	/** Who is reading, their person id (`sideOf`); `undefined` while not known, or for an agent. */
+	reader: string | undefined;
+	/** People's names for the sender lines; a new function redraws the pane and every sender line. */
+	names: PersonNameOf;
 	list: RefObject<VirtualListHandle | null>;
 	/** The rows' heights as measured, kept with the conversation: it is laid out at once as it was. */
 	heights: Map<string, number>;
@@ -801,9 +815,8 @@ export const ConversationPane = memo(function ConversationPane({
 		const timer = setTimeout(() => setLeaving(undefined), leaveTime());
 		return () => clearTimeout(timer);
 	}, [leaving]);
-	const lastKey = items.at(-1)?.key;
 	const drawItem = useCallback(
-		(item: ChatItem) => (
+		(item: ChatItem, last: boolean) => (
 			<div className={styles.row}>
 				<ItemView
 					item={item}
@@ -813,11 +826,11 @@ export const ConversationPane = memo(function ConversationPane({
 					onDetail={onDetail}
 					quoting={quoting}
 					onFillGap={onFillGap}
-					onRetry={item.key === lastKey ? onRetry : undefined}
+					onRetry={last ? onRetry : undefined}
 				/>
 			</div>
 		),
-		[tools, reader, detail, onDetail, quoting, onFillGap, onRetry, lastKey],
+		[tools, reader, detail, onDetail, quoting, onFillGap, onRetry],
 	);
 	return (
 		<AgentTextMenu>
@@ -838,89 +851,91 @@ export const ConversationPane = memo(function ConversationPane({
 							{/* Only the rows near what the reader sees are drawn, however long the conversation. Its wheels
 						    roll only for what the reader sees happen. */}
 							<CaughtUpAt.Provider value={resyncedAt}>
-								<VirtualList
-									ref={list}
-									className={leaving ? styles.arriving : undefined}
-									items={items}
-									itemKey={itemKey}
-									heights={heights}
-									followEnd
-									growing={working || revealing}
-									holdEnd={working || revealing}
-									resyncedAt={resyncedAt}
-									onEndChange={setAtEnd}
-									onStartReached={onLoadEarlier}
-									startPlaceholder={
-										<div className={`${styles.row} ${styles.loadingEarlier}`}>
-											<Text className={styles.marker}>Loading earlier messages…</Text>
-										</div>
-									}
-									footer={
-										<>
-											{/* The marker the compaction will leave, already in its place and saying that it is going on. */}
-											{compacting && (
-												<div className={styles.row}>
-													<Marker active>
-														<CompressIcon />
-														Compacting context…
-													</Marker>
-												</div>
-											)}
-											{/* Waiting for the run's next boundary: each on the side of whom it is from, as it will be. */}
-											{queued.map((message) => {
-												const side = sideOf(message, reader);
-												return (
-													<div
-														key={message.key}
-														className={`${styles.row} ${styles.queuedSlot}`}
-														// Taken back to the composer: it folds away towards it before it goes
-														// (`queuedSlot`).
-														data-leaving={folding?.has(message.key) || undefined}
-													>
-														{/* The reader's own, with Edit to its left (`queuedRow`): taken back into the composer before the
-														    run takes it, to be changed or deleted there. The message comes first for a screen reader. */}
-														<div
-															className={
-																side === "user" && onEditQueued
-																	? styles.queuedRow
-																	: styles.queuedMessage
-															}
-														>
-															<Message.Root from={side} className={styles.queued}>
-																{side === "user" ? (
-																	<Message.Meta>Queued ({message.mode})</Message.Meta>
-																) : (
-																	<SenderLine sender={message} side={side} after="queued" />
-																)}
-																<Message.Body>{message.text}</Message.Body>
-															</Message.Root>
-															{side === "user" && onEditQueued && (
-																<div className={styles.queuedActions}>
-																	<ActionTip label="Edit">
-																		<IconButton
-																			size="medium"
-																			aria-label="Edit"
-																			onClick={() => onEditQueued(message.key)}
-																		>
-																			<EditIcon />
-																		</IconButton>
-																	</ActionTip>
-																</div>
-															)}
-														</div>
+								<PersonNames.Provider value={names}>
+									<VirtualList
+										ref={list}
+										className={leaving ? styles.arriving : undefined}
+										items={items}
+										itemKey={itemKey}
+										heights={heights}
+										followEnd
+										growing={working || revealing}
+										holdEnd={working || revealing}
+										resyncedAt={resyncedAt}
+										onEndChange={setAtEnd}
+										onStartReached={onLoadEarlier}
+										startPlaceholder={
+											<div className={`${styles.row} ${styles.loadingEarlier}`}>
+												<Text className={styles.marker}>Loading earlier messages…</Text>
+											</div>
+										}
+										footer={
+											<>
+												{/* The marker the compaction will leave, already in its place and saying that it is going on. */}
+												{compacting && (
+													<div className={styles.row}>
+														<Marker active>
+															<CompressIcon />
+															Compacting context…
+														</Marker>
 													</div>
-												);
-											})}
-											{retrying && (
-												<div className={styles.row}>
-													<Retrying retry={retrying} />
-												</div>
-											)}
-										</>
-									}
-								>
-									{drawItem}
-								</VirtualList>
+												)}
+												{/* Waiting for the run's next boundary: each on the side of whom it is from, as it will be. */}
+												{queued.map((message) => {
+													const side = sideOf(message, reader);
+													return (
+														<div
+															key={message.key}
+															className={`${styles.row} ${styles.queuedSlot}`}
+															// Taken back to the composer: it folds away towards it before it goes
+															// (`queuedSlot`).
+															data-leaving={folding?.has(message.key) || undefined}
+														>
+															{/* The reader's own, with Edit to its left (`queuedRow`): taken back into the composer before the
+															    run takes it, to be changed or deleted there. The message comes first for a screen reader. */}
+															<div
+																className={
+																	side === "user" && onEditQueued
+																		? styles.queuedRow
+																		: styles.queuedMessage
+																}
+															>
+																<Message.Root from={side} className={styles.queued}>
+																	{side === "user" ? (
+																		<Message.Meta>Queued ({message.mode})</Message.Meta>
+																	) : (
+																		<SenderLine sender={message} side={side} after="queued" />
+																	)}
+																	<Message.Body>{message.text}</Message.Body>
+																</Message.Root>
+																{side === "user" && onEditQueued && (
+																	<div className={styles.queuedActions}>
+																		<ActionTip label="Edit">
+																			<IconButton
+																				size="medium"
+																				aria-label="Edit"
+																				onClick={() => onEditQueued(message.key)}
+																			>
+																				<EditIcon />
+																			</IconButton>
+																		</ActionTip>
+																	</div>
+																)}
+															</div>
+														</div>
+													);
+												})}
+												{retrying && (
+													<div className={styles.row}>
+														<Retrying retry={retrying} />
+													</div>
+												)}
+											</>
+										}
+									>
+										{drawItem}
+									</VirtualList>
+								</PersonNames.Provider>
 							</CaughtUpAt.Provider>
 						</Stack>
 					</ScrollArea.Content>

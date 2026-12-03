@@ -1148,6 +1148,7 @@ describe("TUI fake cursor", () => {
 		const tui: TUI = new TuiMainScreen(terminal);
 		const input = new Input();
 		input.setValue("abc");
+		input.handleInput("\x01"); // Ctrl+A: the cursor on "a"
 		tui.addChild(input);
 		tui.setFocus(input);
 		tui.start();
@@ -1168,6 +1169,7 @@ describe("TUI fake cursor", () => {
 		const tui: TUI = new TuiMainScreen(terminal, true);
 		const input = new Input();
 		input.setValue("abc");
+		input.handleInput("\x01"); // Ctrl+A: the cursor on "a"
 		tui.addChild(input);
 		tui.start();
 		await terminal.waitForRender();
