@@ -1,78 +1,133 @@
-// The server-side key custody contract and backend registry for kinds implementing `secrets.vault`.
+// Server-only vault contributions and stable errors at the key custody boundary.
 
 import {
 	type Context,
-	defineRegistry,
 	type FacetHost,
+	type KindName,
 	keyedEntries,
 	type P4Principal,
 	PluginError,
+	type Self,
 	type TableItem,
+	type ThingId,
 } from "@earendil-works/p4/v1";
+import { selectBinding } from "../things/binding.ts";
+import { ThingInterfaces, ThingKinds, ThingsStore } from "../things/contract.server.ts";
+import { FileVaultKind, VaultV1 } from "./contract.ts";
+import { messages } from "./messages.ts";
+import { secretsPlugin } from "./plugin.ts";
 
-/** Required size of an encryption key supplied to Secrets. */
-export const SECRET_KEY_BYTES = 32;
+/**
+ * Key-only storage for a kind implementing VaultV1. Account access must be independent of Secrets.
+ * Honor context cancellation, never log keys or credentials, and retain keys for older backups.
+ * Report absent keys as `pi.secrets.key-missing` and access refusals as `pi.secrets.access-denied`.
+ */
+export interface VaultBackend {
+	readonly kind: KindName;
+	/**
+	 * Durably creates a random 256-bit key if absent, returning its SHA-256 fingerprint in lowercase hex.
+	 * A retry returns the existing key's fingerprint, never overwrites it. Provision only on request.
+	 */
+	provisionKey(vault: ThingId, context: Context): Promise<string>;
+	/** Returns a fresh, owned 32-byte key buffer, which Secrets verifies and clears. Never provisions or replaces a key. */
+	loadKey(vault: ThingId, fingerprint: string, context: Context): Promise<Uint8Array>;
+}
 
-/** An opaque reference that always resolves to the same key, plus a fresh key buffer that must be cleared after use. */
-type VaultKey = { readonly keyReference: string; readonly value: Uint8Array };
+/** Each server plugin contributes a backend for its own vault kind. No secret payload enters this registry. */
+export const VaultBackends = secretsPlugin.registry<VaultBackend, ReadonlyMap<string, TableItem<VaultBackend>>>(
+	"backends",
+	{ version: 1 },
+);
 
-/** A concrete vault kind's server backend. It supplies keys and never receives secret values. */
-export type VaultBackend = {
-	readonly kind: string;
-	/** Supplies the active key for a new write; it may provision the vault's first key. */
-	activeKey(vault: string, context: Context): Promise<VaultKey>;
-	/** Returns the retained key for `keyReference`, allowing values written before rotation to remain readable. */
-	keyByReference(vault: string, keyReference: string, context: Context): Promise<Uint8Array>;
-};
-
-/** Installed vault backends by concrete kind name. */
-export type VaultBackendMap = ReadonlyMap<string, TableItem<VaultBackend>>;
-
-/** Vault backends contributed by their concrete kinds' server facets. */
-export const VaultBackends = defineRegistry<readonly VaultBackend[], VaultBackendMap>("secrets.vault-backends", {
-	version: 1,
-});
-
-/** Serves the backend registry. Duplicate kind names are reported and the first contribution is used. */
+/** Index contributions by both kind and actual plugin path, so a foreign contribution cannot displace the kind's owner. */
 export function serveVaultBackends(host: FacetHost<P4Principal>): void {
 	host.serve(VaultBackends, {
 		compose: (table, { report }) =>
 			keyedEntries(
-				table,
-				(backends) => Object.fromEntries(backends.map((backend) => [backend.kind, backend])),
+				table.map((entry) => ({ ...entry, value: entry })),
+				({ plugin, value }) => ({ [backendKey(value.kind, plugin)]: value }),
 				report,
 			),
 	});
 }
 
+function backendKey(kind: KindName, plugin: string): string {
+	return JSON.stringify([kind, plugin]);
+}
+
+/** Resolves the backend contributed by the plugin that serves the vault kind. Also used before the seed exists. */
+export function vaultBackendByKind(self: Pick<Self<P4Principal>, "registry">) {
+	const kinds = self.registry(ThingKinds);
+	const interfaces = self.registry(ThingInterfaces);
+	const backends = self.registry(VaultBackends);
+	return (kind: KindName): VaultBackend => {
+		const owner = kinds.value.get(kind);
+		if (
+			owner === undefined ||
+			selectBinding(VaultV1.identity, kind, owner, interfaces.value.get(VaultV1.name)).kind === "refused"
+		)
+			throw secretError("vault-failed");
+		const backend = backends.value.get(backendKey(kind, owner.plugin))?.value;
+		if (backend === undefined) throw secretError("vault-failed");
+		return backend;
+	};
+}
+
+export type VaultBackendLookup = ReturnType<typeof vaultBackendLookup>;
+
+/** Resolves a vault's kind from Things and its backend from the current registry. */
+export function vaultBackendLookup(self: Pick<Self<P4Principal>, "get" | "registry">) {
+	const things = self.get(ThingsStore, {});
+	const byKind = vaultBackendByKind(self);
+	const forVault = async (vault: ThingId, context: Context): Promise<VaultBackend | undefined> => {
+		const row = (await things.things.one.page({ thing: vault }, 1, context)).items[0];
+		return row === undefined ? undefined : byKind(row.kind);
+	};
+	return {
+		byKind,
+		forVault,
+		forKey: async (vault: ThingId, context: Context): Promise<VaultBackend> => {
+			// A legacy interrupted seed (or removed file Thing) can have a registered key without a Things row.
+			// Only loading an exact registered key may use that compatibility path.
+			return (await forVault(vault, context)) ?? byKind(FileVaultKind.name);
+		},
+	};
+}
+
+/** Required size of an encryption key supplied to Secrets. */
+export const SECRET_KEY_BYTES = 32;
+
 const ERRORS = {
-	item_missing: "Secret value is missing",
-	key_missing: "Secret vault key is missing",
-	access_denied: "Secret access denied",
-	vault_failed: "Secret vault failed",
-	changed: "Secret value changed",
+	"item-missing": { text: "Secret value is missing", message: messages.message("itemMissing") },
+	"item-unreadable": { text: "Secret value is unreadable", message: messages.message("itemUnreadable") },
+	"key-missing": { text: "Secret vault key is missing", message: messages.message("keyMissing") },
+	"access-denied": { text: "Secret access denied", message: messages.message("accessDenied") },
+	"vault-failed": { text: "Secret vault failed", message: messages.message("vaultFailed") },
 } as const;
 
 type SecretErrorCode = keyof typeof ERRORS;
 
-/** Returns a known Secrets error containing no backend details. */
+/** Returns a known Secrets error containing no custodian details. */
 export function secretError(code: SecretErrorCode): PluginError {
-	return new PluginError(`secrets.${code}`, ERRORS[code]);
+	const error = ERRORS[code];
+	return new PluginError(secretsPlugin.id(code), error.text, { message: error.message });
 }
 
-/** Preserves an allowed backend error and replaces every other thrown value with `secrets.vault_failed`. */
+/** Preserves a known key or decryption error without diagnostics; replaces other failures with `vault-failed`. */
 export function sanitizeVaultError(error: unknown): PluginError {
 	try {
 		if (error instanceof PluginError) {
 			switch (error.code) {
-				case "secrets.key_missing":
-					return secretError("key_missing");
-				case "secrets.access_denied":
-					return secretError("access_denied");
+				case secretsPlugin.id("item-unreadable"):
+					return secretError("item-unreadable");
+				case secretsPlugin.id("key-missing"):
+					return secretError("key-missing");
+				case secretsPlugin.id("access-denied"):
+					return secretError("access-denied");
 			}
 		}
 	} catch {
-		// A backend's thrown value can itself throw when inspected.
+		// A filesystem boundary's thrown value can itself throw when inspected.
 	}
-	return secretError("vault_failed");
+	return secretError("vault-failed");
 }
