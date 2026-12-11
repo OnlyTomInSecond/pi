@@ -93,6 +93,107 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
+	it("leaves terminal mouse reporting off when the renderer is not given the mouse", async () => {
+		const terminal = new RecordingTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { mouse: false });
+		tui.addChild({ render: () => ["content"], invalidate() {} });
+		const writeText = (): string =>
+			terminal.events
+				.filter((event) => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+
+		tui.start();
+		await terminal.waitForRender();
+		assert.ok(!writeText().includes("\x1b[?1000h"), "no mouse reporting while the terminal owns selection");
+		assert.ok(writeText().includes("\x1b[?1007l"), "the wheel must not become cursor keys");
+
+		tui.setMouseEnabled(true);
+		await terminal.waitForRender();
+		assert.ok(writeText().includes("\x1b[?1000h"), "enabling the mouse reports button events");
+		assert.ok(writeText().includes("\x1b[?1007h"), "the terminal's alternate scroll is restored");
+
+		tui.setMouseEnabled(false);
+		await terminal.waitForRender();
+		assert.ok(writeText().includes("\x1b[?1000l"), "disabling the mouse hands selection back to the terminal");
+		assert.ok(writeText().includes("\x1b[?1007l"), "the wheel must not become cursor keys again");
+		tui.stop();
+	});
+
+	it("scrolls instead of editing the input when the terminal sends the wheel as arrow keys", async () => {
+		const terminal = new RecordingTerminal(20, 6);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { mouse: false });
+		const transcript = new ScrollView(
+			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
+			{ follow: "end", primary: true },
+		);
+		const editorInputs: string[] = [];
+		const editor = {
+			focused: false,
+			render: () => ["editor"],
+			invalidate: () => {},
+			handleInput: (data: string) => editorInputs.push(data),
+		};
+		tui.setLayoutRoot(
+			new VStack([
+				{ component: transcript, basis: 0, grow: 1, minSize: 1 },
+				{ component: editor, basis: 1, shrink: 0 },
+			]),
+		);
+		tui.setFocus(editor);
+		tui.start();
+		await terminal.waitForRender();
+		const bottom = transcript.scrollTop;
+
+		// Kitty ignores DECSET 1007 and sends the wheel as an ArrowUp press and its release.
+		terminal.sendInput("\x1b[A");
+		terminal.sendInput("\x1b[1;1:3A");
+		await terminal.waitForRender();
+		assert.strictEqual(transcript.scrollTop, bottom - 1);
+		assert.deepStrictEqual(editorInputs, []);
+
+		// A fast wheel spin delivers the press and the release in separate stdin reads.
+		terminal.sendInput("\x1b[A");
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		terminal.sendInput("\x1b[1;1:3A");
+		await terminal.waitForRender();
+		assert.strictEqual(transcript.scrollTop, bottom - 2);
+		assert.deepStrictEqual(editorInputs, []);
+		tui.stop();
+	});
+
+	it("replays an arrow press that is not part of a wheel pair", async () => {
+		const terminal = new RecordingTerminal(20, 6);
+		const tui = new TuiAltScreen(terminal, undefined, undefined, { mouse: false });
+		const transcript = new ScrollView(
+			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
+			{ follow: "end", primary: true },
+		);
+		const editorInputs: string[] = [];
+		const editor = {
+			focused: false,
+			render: () => ["editor"],
+			invalidate: () => {},
+			handleInput: (data: string) => editorInputs.push(data),
+		};
+		tui.setLayoutRoot(
+			new VStack([
+				{ component: transcript, basis: 0, grow: 1, minSize: 1 },
+				{ component: editor, basis: 1, shrink: 0 },
+			]),
+		);
+		tui.setFocus(editor);
+		tui.start();
+		await terminal.waitForRender();
+		const bottom = transcript.scrollTop;
+
+		terminal.sendInput("\x1b[A");
+		await new Promise((resolve) => setTimeout(resolve, 80));
+		assert.deepStrictEqual(editorInputs, ["\x1b[A"]);
+		assert.strictEqual(transcript.scrollTop, bottom);
+		tui.stop();
+	});
+
 	it("renders a terminal-height viewport and preserves manual scroll position", async () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);
@@ -579,22 +680,21 @@ describe("TuiAltScreen", () => {
 	it("applies runtime wheel line count updates", async () => {
 		const terminal = new VirtualTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal, undefined, undefined, { wheelScrollLines: 3 });
-		const deltas: Array<number | undefined> = [];
-		tui.addChild(
-			new MouseRegion(new Text("wheel target", 0, 0), (event) => {
-				if (event.type !== "wheel") return undefined;
-				deltas.push(event.wheelDelta);
-				return { handled: true };
-			}),
-		);
+		const lines = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`);
+		const view = new ScrollView(new Text(lines.join("\n"), 0, 0), { follow: "end", primary: true });
+		tui.setLayoutRoot(view);
 		tui.start();
 		try {
 			await terminal.waitForRender();
-			terminal.sendInput("\x1b[<64;1;1M");
-			tui.setWheelScrollLines(2);
-			terminal.sendInput("\x1b[<65;1;1M");
-			terminal.sendInput("\x1b[<72;1;1M");
-			assert.deepStrictEqual(deltas, [-3, 2, -10]);
+			const deltas: number[] = [];
+			for (const input of ["\x1b[<64;1;1M", "\x1b[<65;1;1M", "\x1b[<72;1;1M"]) {
+				if (input.includes("<72")) tui.setWheelScrollLines(2);
+				const before = view.scrollTop;
+				terminal.sendInput(input);
+				await terminal.waitForRender();
+				deltas.push(view.scrollTop - before);
+			}
+			assert.deepStrictEqual(deltas, [-3, 3, -10]);
 		} finally {
 			tui.stop();
 		}
@@ -2171,28 +2271,34 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
-	it("lets mouse-aware components consume wheel events before viewport scrolling", async () => {
-		const terminal = new VirtualTerminal(20, 3);
+	it("scrolls the transcript on a wheel event even over a component that handles wheels", async () => {
+		const terminal = new VirtualTerminal(40, 10);
 		const tui = new TuiAltScreen(terminal);
-		let wheelEvents = 0;
-		tui.addChild(
-			new MouseRegion(
-				new Text(Array.from({ length: 8 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
-				(event) => {
-					if (event.type !== "wheel") return undefined;
-					wheelEvents += 1;
-					return { handled: true };
-				},
-			),
+		const wheelEvents: TuiMouseEvent[] = [];
+		const lines = Array.from({ length: 60 }, (_, index) => `line ${index + 1}`);
+		const transcript = new ScrollView(new Text(lines.join("\n"), 0, 0), { follow: "end", primary: true });
+		// A dock component that claims wheel events, as a list in the document would.
+		const dock = new MouseRegion(new Text("dock", 0, 0), (event) => {
+			if (event.type !== "wheel") return undefined;
+			wheelEvents.push(event);
+			return { handled: true };
+		});
+		tui.setLayoutRoot(
+			new VStack([
+				{ component: transcript, basis: 0, grow: 1, minSize: 1 },
+				{ component: dock, basis: 2, minSize: 1 },
+			]),
 		);
 		tui.start();
 		await terminal.waitForRender();
-		const viewportTop = tui.viewportTop;
+		tui.renderNow();
+		const before = transcript.scrollTop;
 
-		terminal.sendInput("\x1b[<64;1;1M");
+		terminal.sendInput("\x1b[<64;3;9M"); // wheel up over the dock row
 		await terminal.waitForRender();
-		assert.strictEqual(wheelEvents, 1);
-		assert.strictEqual(tui.viewportTop, viewportTop);
+
+		assert.ok(transcript.scrollTop < before, "the wheel scrolls the transcript");
+		assert.deepStrictEqual(wheelEvents, [], "components do not treat the wheel as input");
 		tui.stop();
 	});
 

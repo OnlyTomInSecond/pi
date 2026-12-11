@@ -465,6 +465,13 @@ export const SettingsSchema = Type.Object(
 				default: SETTINGS_DEFAULTS.fullscreenCopyOnSelect,
 			}),
 		),
+		fullscreenMouse: Type.Optional(
+			Type.Union([Type.Literal("app"), Type.Literal("terminal")], {
+				description:
+					'No effect in regular TUI mode. "terminal" leaves terminal mouse reporting off so the terminal keeps click-drag selection and copy; "app" captures the mouse for wheel scrolling, hover and scrollbar dragging.',
+				default: SETTINGS_DEFAULTS.fullscreenMouse,
+			}),
+		),
 		fullscreenWheelScrollLines: Type.Optional(
 			Type.Union([Type.Number(), Type.Literal("auto")], {
 				description: "Lines scrolled per wheel event in fullscreen mode; numeric values are clamped from 1 to 100.",

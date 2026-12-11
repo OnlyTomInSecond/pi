@@ -769,6 +769,20 @@
       "description": "No effect in regular TUI mode.",
       "default": true
     },
+    "fullscreenMouse": {
+      "anyOf": [
+        {
+          "type": "string",
+          "const": "app"
+        },
+        {
+          "type": "string",
+          "const": "terminal"
+        }
+      ],
+      "description": "No effect in regular TUI mode. \"terminal\" leaves terminal mouse reporting off so the terminal keeps click-drag selection and copy; \"app\" captures the mouse for wheel scrolling, hover and scrollbar dragging.",
+      "default": "terminal"
+    },
     "fullscreenWheelScrollLines": {
       "anyOf": [
         {

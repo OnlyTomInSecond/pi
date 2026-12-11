@@ -29,7 +29,7 @@ Regular terminal mode works without additional configuration.
 
 ### Fix slow fullscreen scrolling
 
-In fullscreen mode, Pi owns the viewport, so iTerm2 sends mouse-wheel reports instead of scrolling native terminal history. Fast trackpad gestures can then move only about one line at a time.
+In fullscreen mode with `fullscreenMouse: "app"`, Pi owns the viewport, so iTerm2 sends mouse-wheel reports instead of scrolling native terminal history. Fast trackpad gestures can then move only about one line at a time.
 
 To change this behavior:
 
@@ -65,7 +65,7 @@ This sends a raw linefeed, which Pi cannot distinguish from `Ctrl+J`. Remove the
 
 ### Open links in fullscreen mode
 
-Links remain clickable in fullscreen mode, but Ghostty does not show its normal hover underline or URL preview while Pi captures mouse input. Hold `Shift+Command` on macOS or `Shift+Ctrl` on Linux to use Ghostty's native link handling.
+Links remain clickable in fullscreen mode with `fullscreenMouse: "app"`, but Ghostty does not show its normal hover underline or URL preview while Pi captures mouse input. Hold `Shift+Command` on macOS or `Shift+Ctrl` on Linux to use Ghostty's native link handling.
 
 ## WezTerm
 

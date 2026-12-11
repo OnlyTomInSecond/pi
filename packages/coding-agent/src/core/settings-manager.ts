@@ -1315,6 +1315,16 @@ export class SettingsManager {
 		this.save();
 	}
 
+	getFullscreenMouse(): "app" | "terminal" {
+		return this.settings.fullscreenMouse === "app" ? "app" : SETTINGS_DEFAULTS.fullscreenMouse;
+	}
+
+	setFullscreenMouse(mode: "app" | "terminal"): void {
+		this.globalSettings.fullscreenMouse = mode;
+		this.markModified("fullscreenMouse");
+		this.save();
+	}
+
 	getFullscreenWheelScrollLines(): WheelScrollLines {
 		const lines = this.settings.fullscreenWheelScrollLines;
 		return typeof lines === "number" && Number.isFinite(lines)

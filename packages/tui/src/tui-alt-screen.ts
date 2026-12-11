@@ -7,7 +7,7 @@ import {
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import { ScrollView } from "./components/scroll-view.ts";
 import { getKeybindings } from "./keybindings.ts";
-import { isKeyRelease } from "./keys.ts";
+import { isKeyRelease, isKeyRepeat, matchesKey } from "./keys.ts";
 import {
 	getLayoutBoxesAt,
 	getScrollbarGeometry,
@@ -67,6 +67,18 @@ const ENABLE_AUTOWRAP = "\x1b[?7h";
 const ENABLE_BUTTON_MOTION_MOUSE = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
 const ENABLE_ALL_MOTION_MOUSE = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h";
 const DISABLE_MOUSE = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+/**
+ * Without the captured mouse, terminals turn the wheel in the alternate screen into cursor keys
+ * (alternate scroll), which walks the input's history instead of scrolling the transcript.
+ */
+const DISABLE_ALTERNATE_SCROLL = "\x1b[?1007l";
+const ENABLE_ALTERNATE_SCROLL = "\x1b[?1007h";
+/**
+ * How long an arrow press waits for the release that decides whether it was a wheel notch. A terminal
+ * that turns the wheel into arrow keys writes press and release together, so the release arrives within
+ * a frame or two, while a tapped arrow key is held for at least a display frame. See handleAlternateScrollKey().
+ */
+const ALTERNATE_SCROLL_HOLD_MS = 50;
 const FOCUS_IN = "\x1b[I";
 const FOCUS_OUT = "\x1b[O";
 const BEGIN_SYNCHRONIZED_OUTPUT = "\x1b[?2026h";
@@ -252,7 +264,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		y: number;
 	};
 	private readonly wheelScroll: WheelScrollAccelerator;
-	private readonly mouseEnabled: boolean;
+	private mouseEnabled: boolean;
+	/** Arrow press waiting for the release that tells a wheel notch from a typed key. */
+	private heldAlternateScrollPress?: { data: string; direction: -1 | 1 };
+	private alternateScrollHoldTimer?: NodeJS.Timeout;
+	private replayingAlternateScrollPress = false;
 	private readonly searchMatchStyle: (text: string) => string;
 	private readonly searchCurrentMatchStyle: (text: string) => string;
 	private readonly searchNavigationButtonStyle: (text: string, hovered: boolean) => string;
@@ -301,6 +317,29 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	setWheelScrollLines(lines: WheelScrollLines): void {
 		this.wheelScroll.setLines(lines);
+	}
+
+	/**
+	 * Turn terminal mouse reporting on or off while the alternate screen is active. With it off the
+	 * terminal keeps click-drag selection and copy, at the cost of wheel events, hover and scrollbar
+	 * dragging, which need the captured mouse.
+	 */
+	setMouseEnabled(enabled: boolean): void {
+		if (this.mouseEnabled === enabled) return;
+		this.mouseEnabled = enabled;
+		this.releaseAlternateScrollPress();
+		this.clearTextSelection();
+		this.stopScrollbarHover();
+		this.stopScrollbarDrag();
+		this.clearComponentMouseGesture();
+		this.lastClick = undefined;
+		if (!this.altScreenActive) return;
+		this.terminal.write(
+			enabled
+				? `${this.mouseEnableSequence()}${ENABLE_ALTERNATE_SCROLL}`
+				: `${DISABLE_MOUSE}${DISABLE_ALTERNATE_SCROLL}`,
+		);
+		this.requestRender();
 	}
 
 	getCopyOnSelect(): boolean {
@@ -379,23 +418,26 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.clearComponentMouseGesture();
 		this.lastComponentClick = undefined;
 		this.resetRenderState();
+		this.terminal.write(
+			`${ENTER_ALT_SCREEN}${DISABLE_AUTOWRAP}${this.mouseEnabled ? this.mouseEnableSequence() : DISABLE_ALTERNATE_SCROLL}\x1b[2J\x1b[H\x1b[?25l`,
+		);
+	}
+
+	// Multiplexers can lag when every pointer movement is forwarded. Button-motion tracking
+	// preserves clicks, wheel events, selections, and scrollbar dragging.
+	private mouseEnableSequence(): string {
 		const term = process.env.TERM?.toLowerCase() ?? "";
-		// Multiplexers can lag when every pointer movement is forwarded. Button-motion
-		// tracking preserves clicks, wheel events, selections, and scrollbar dragging.
-		const mouseSequence =
-			process.env.TMUX !== undefined ||
+		return process.env.TMUX !== undefined ||
 			process.env.ZELLIJ !== undefined ||
 			process.env.STY !== undefined ||
 			term.startsWith("tmux") ||
 			term.startsWith("screen")
-				? ENABLE_BUTTON_MOTION_MOUSE
-				: ENABLE_ALL_MOTION_MOUSE;
-		this.terminal.write(
-			`${ENTER_ALT_SCREEN}${DISABLE_AUTOWRAP}${this.mouseEnabled ? mouseSequence : ""}\x1b[2J\x1b[H\x1b[?25l`,
-		);
+			? ENABLE_BUTTON_MOTION_MOUSE
+			: ENABLE_ALL_MOTION_MOUSE;
 	}
 
 	protected override beforeTerminalStop(_options: TuiStopOptions): void {
+		this.releaseAlternateScrollPress();
 		this.closeSearch();
 		this.stopSelectionAutoScroll();
 		this.selectionPressActive = false;
@@ -405,7 +447,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.flashes.dispose();
 		if (!this.altScreenActive) return;
 		this.terminal.write(
-			`${BEGIN_SYNCHRONIZED_OUTPUT}${this.deleteKittyImages()}${this.mouseEnabled ? DISABLE_MOUSE : ""}${ENABLE_AUTOWRAP}${END_SYNCHRONIZED_OUTPUT}`,
+			`${BEGIN_SYNCHRONIZED_OUTPUT}${this.deleteKittyImages()}${this.mouseEnabled ? DISABLE_MOUSE : ENABLE_ALTERNATE_SCROLL}${ENABLE_AUTOWRAP}${END_SYNCHRONIZED_OUTPUT}`,
 		);
 		this.uploadedKittyImages.clear();
 	}
@@ -440,7 +482,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	protected override getExitRestorePrefix(): string {
 		const prefix = super.getExitRestorePrefix();
 		if (!this.altScreenActive) return prefix;
-		return `${END_SYNCHRONIZED_OUTPUT}${this.mouseEnabled ? DISABLE_MOUSE : ""}${ENABLE_AUTOWRAP}${prefix}`;
+		return `${END_SYNCHRONIZED_OUTPUT}${this.mouseEnabled ? DISABLE_MOUSE : ENABLE_ALTERNATE_SCROLL}${ENABLE_AUTOWRAP}${prefix}`;
 	}
 
 	protected override getExitRestoreSuffix(): string {
@@ -700,6 +742,72 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.mousePressMoved = false;
 	}
 
+	/**
+	 * Terminals that do not honour DECSET 1007 (kitty) turn the wheel in the alternate screen into an
+	 * ArrowUp/ArrowDown press followed by its release while the mouse is not captured, which moves the
+	 * prompt cursor instead of scrolling the transcript. A wheel's release always comes, so hold the press
+	 * and let what arrives first decide: the release means a wheel notch, anything else means a key.
+	 */
+	private handleAlternateScrollKey(data: string): { consume?: boolean } | undefined {
+		if (this.replayingAlternateScrollPress) return undefined;
+		const held = this.heldAlternateScrollPress;
+		if (held) {
+			this.heldAlternateScrollPress = undefined;
+			this.clearAlternateScrollHold();
+			if (isKeyRelease(data) && this.alternateScrollDirection(data) === held.direction) {
+				this.scrollBy(held.direction);
+				return { consume: true };
+			}
+			this.replayAlternateScrollPress(held.data);
+		}
+		if (!this.holdsAlternateScrollPress() || isKeyRelease(data) || isKeyRepeat(data)) return undefined;
+		const direction = this.alternateScrollDirection(data);
+		if (direction === undefined) return undefined;
+		this.heldAlternateScrollPress = { data, direction };
+		this.alternateScrollHoldTimer = setTimeout(() => this.releaseAlternateScrollPress(), ALTERNATE_SCROLL_HOLD_MS);
+		this.alternateScrollHoldTimer.unref();
+		return { consume: true };
+	}
+
+	/** Only a terminal that reports key releases, ignores alternate-scroll control, and has no overlay holds. */
+	private holdsAlternateScrollPress(): boolean {
+		return (
+			!this.mouseEnabled &&
+			this.terminal.kittyProtocolActive &&
+			!this.shouldDeferViewportInput() &&
+			!this.activeSearch?.overlay?.isFocused()
+		);
+	}
+
+	/** Give the held press back as the key it was, because nothing said it came from the wheel. */
+	private releaseAlternateScrollPress(): void {
+		this.clearAlternateScrollHold();
+		const held = this.heldAlternateScrollPress;
+		this.heldAlternateScrollPress = undefined;
+		if (held) this.replayAlternateScrollPress(held.data);
+	}
+
+	private clearAlternateScrollHold(): void {
+		if (!this.alternateScrollHoldTimer) return;
+		clearTimeout(this.alternateScrollHoldTimer);
+		this.alternateScrollHoldTimer = undefined;
+	}
+
+	private alternateScrollDirection(data: string): -1 | 1 | undefined {
+		if (matchesKey(data, "up")) return -1;
+		if (matchesKey(data, "down")) return 1;
+		return undefined;
+	}
+
+	private replayAlternateScrollPress(data: string): void {
+		this.replayingAlternateScrollPress = true;
+		try {
+			this.dispatchTerminalInput(data);
+		} finally {
+			this.replayingAlternateScrollPress = false;
+		}
+	}
+
 	private handleViewportInput(data: string): { consume?: boolean } | undefined {
 		if (data === FOCUS_OUT) {
 			const hadActiveSelection = this.selectionPressActive;
@@ -725,6 +833,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		if (data === FOCUS_IN) return { consume: true };
 
+		const alternateScroll = this.handleAlternateScrollKey(data);
+		if (alternateScroll) return alternateScroll;
+
 		const wheelEvent = this.parseWheelEvent(data);
 		if (wheelEvent) {
 			const lines = this.wheelScroll.next(wheelEvent.direction, performance.now());
@@ -732,10 +843,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			const wheelDelta =
 				wheelEvent.direction * ((wheelEvent.button & 8) !== 0 ? lines * ALT_WHEEL_SCROLL_MULTIPLIER : lines);
 			const event = this.createMouseEvent("wheel", wheelEvent.button, wheelEvent.x, wheelEvent.y, { wheelDelta });
+			// The wheel scrolls content: it goes to an open overlay (dialogs scroll their own lists) and
+			// otherwise to the scroll views, never to components that would treat it as input.
 			const overlay = this.dispatchMouseToOverlay(event);
-			const result = overlay.result ?? (overlay.hit ? undefined : this.dispatchMouseToLayout(event));
-			if (result) {
-				if (this.applyMouseDispatchResult(event, result)) this.requestRender();
+			if (overlay.result) {
+				if (this.applyMouseDispatchResult(event, overlay.result)) this.requestRender();
 				return { consume: true };
 			}
 			this.routeWheel(wheelEvent, wheelDelta);
