@@ -16,23 +16,22 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-	AgentConversation,
 	BACKGROUND_CONTEXT as context,
-	type MachineId,
-	MachineV1,
 	type SessionId,
-	SessionWorkspace,
 	sessionOf,
-	ThisDevice,
 	until,
 	type WorkspaceId,
 	withTicks,
 } from "@earendil-works/p4/v1";
+import { Project } from "@earendil-works/p4/v1/coding";
+import { type MachineId, MachineV1, ThisDevice } from "@earendil-works/p4/v1/environments";
 import { OneThing } from "@earendil-works/p4/v1/server";
+import { AgentConversation, SessionWorkspace } from "@earendil-works/p4/v1/sessions";
 import {
 	BROWSER_SKIP,
 	DESKTOP,
 	ids,
+	owner as machineOwner,
 	type OpenedPage,
 	openPage,
 	PHONE,
@@ -40,17 +39,15 @@ import {
 	SHOTS,
 	TEST_MODEL_PROVIDER,
 	testModelProvider,
+	thingsStore,
 	type Viewport,
+	within,
 } from "@earendil-works/p4/v1/testing";
 import type { ConversationView } from "@earendil-works/p4/v1/worker";
-import { within } from "../../../test/until.ts";
-import { Project } from "../../coding/contract.ts";
-import { address } from "../../coding/test/area-world.ts";
-import { starterOpensWith } from "../../coding/test/starter-coding.ts";
-import { ThingsStore } from "../../things/contract.server.ts";
-import { NO_PARENT } from "../../things/tables.ts";
-import { BY } from "../../things/test/kind-server.ts";
-import { pathTo } from "../../things/test/test-app-page.ts";
+import { address } from "../../../test/coding-area.ts";
+import { pathTo } from "../../../test/page-tools.ts";
+import { starterOpensWith } from "../../../test/starter-coding.ts";
+import { BY } from "../../../test/things/kind-server.ts";
 
 /** The answer writer the coding frame's tests load beside the test model provider. */
 const ANSWER = fileURLToPath(new URL("../../../test/plugins/transcript-answer/", import.meta.url));
@@ -74,8 +71,8 @@ async function attachWorld(viewport: Viewport): Promise<AttachWorld> {
 			viewport,
 			as: (server, ctx) =>
 				server.host.root(async (rctx) => {
-					const store = await rctx.get(ThingsStore, {});
-					const pi = (await store.workspaces.children.page({ parent: NO_PARENT }, 1, ctx)).items[0]!.workspace;
+					const store = await thingsStore(server.host, rctx);
+					const pi = store.pi;
 					const one = await rctx.get(OneThing, { kind: ThisDevice.name });
 					// This device's one thing is a machine.
 					made.device = (await until(
@@ -86,7 +83,7 @@ async function attachWorld(viewport: Viewport): Promise<AttachWorld> {
 					await starterOpensWith(store, pi, ctx);
 					const owner = {
 						kind: "person",
-						person: (await store.machineOwner({}, ctx)).person,
+						person: (await machineOwner(server, ctx)).person,
 						name: "Anna",
 					} as const;
 					const provider = await testModelProvider(server, { workspace: pi, by: owner }, ctx);

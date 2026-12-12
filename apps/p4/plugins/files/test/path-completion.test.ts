@@ -17,32 +17,26 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import {
-	BACKGROUND_CONTEXT as context,
-	type MachineId,
-	SessionWorkspace,
-	sessionOf,
-	ThisDevice,
-	until,
-	type WorkspaceId,
-} from "@earendil-works/p4/v1";
+import { BACKGROUND_CONTEXT as context, sessionOf, until, type WorkspaceId } from "@earendil-works/p4/v1";
+import { Project } from "@earendil-works/p4/v1/coding";
+import { type MachineId, ThisDevice } from "@earendil-works/p4/v1/environments";
 import { OneThing } from "@earendil-works/p4/v1/server";
+import { SessionWorkspace } from "@earendil-works/p4/v1/sessions";
 import {
 	BROWSER_SKIP,
 	DESKTOP,
+	owner as machineOwner,
 	type OpenedPage,
 	openPage,
 	PHONE,
 	TEST_MODEL_PROVIDER,
+	thingsStore,
 	type Viewport,
+	within,
 } from "@earendil-works/p4/v1/testing";
-import { within } from "../../../test/until.ts";
-import { Project } from "../../coding/contract.ts";
-import { address } from "../../coding/test/area-world.ts";
-import { starterOpensWith } from "../../coding/test/starter-coding.ts";
-import { ThingsStore } from "../../things/contract.server.ts";
-import { NO_PARENT } from "../../things/tables.ts";
-import { BY } from "../../things/test/kind-server.ts";
+import { address } from "../../../test/coding-area.ts";
+import { starterOpensWith } from "../../../test/starter-coding.ts";
+import { BY } from "../../../test/things/kind-server.ts";
 import { stepLabel } from "../file-open.ts";
 
 /**
@@ -81,8 +75,8 @@ async function pathWorld(viewport: Viewport): Promise<PathWorld> {
 					home = server.home;
 					await mkdir(join(home, "docs"));
 					await writeFile(join(home, "docs", "a.txt"), "a");
-					const store = await rctx.get(ThingsStore, {});
-					const pi = (await store.workspaces.children.page({ parent: NO_PARENT }, 1, ctx)).items[0]!.workspace;
+					const store = await thingsStore(server.host, rctx);
+					const pi = store.pi;
 					const one = await rctx.get(OneThing, { kind: ThisDevice.name });
 					// This device's one thing is a machine.
 					const device = (await until(
@@ -96,7 +90,7 @@ async function pathWorld(viewport: Viewport): Promise<PathWorld> {
 					const project = await make(Project.name, pi, "webshop", { folder: work });
 					const location = { machine: device, folder: work };
 					path = [pi, project, sessionOf(await make(SessionWorkspace.name, project, "Deploy fix", { location }))];
-					const owner = (await store.machineOwner({}, ctx)).person;
+					const owner = (await machineOwner(server, ctx)).person;
 					return { kind: "person", person: owner, name: "Anna" } as const;
 				}, ctx),
 		},
